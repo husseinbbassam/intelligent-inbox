@@ -21,7 +21,7 @@ func NewHumanFeedbackRepository(db *gorm.DB) domain.HumanFeedbackRepository {
 
 func (r *humanFeedbackRepo) Create(ctx context.Context, feedback *domain.HumanFeedback) error {
 	if err := r.db.WithContext(ctx).Create(feedback).Error; err != nil {
-		return fmt.Errorf("create human feedback: %w", err)
+		return fmt.Errorf("create human feedback: %w", mapError(err))
 	}
 	return nil
 }

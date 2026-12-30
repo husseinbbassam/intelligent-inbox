@@ -2,10 +2,14 @@ package main
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"log"
+	"net/http"
 	"os"
 	"os/signal"
 	"syscall"
+	"time"
 
 	"github.com/husseinbbassam/intelligent-inbox/internal/api"
 	"github.com/husseinbbassam/intelligent-inbox/internal/infrastructure"
@@ -14,65 +18,68 @@ import (
 )
 
 func main() {
-	// ── Configuration ────────────────────────────────────────────────────────
-	dsn := mustEnv("POSTGRES_DSN")
-	azureEndpoint := mustEnv("AZURE_OPENAI_ENDPOINT")
-	azureAPIKey := mustEnv("AZURE_OPENAI_API_KEY")
-	azureDeployment := mustEnv("AZURE_OPENAI_DEPLOYMENT")
-	port := getEnv("PORT", "8080")
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
 
-	// ── Infrastructure layer ─────────────────────────────────────────────────
-	db, err := repository.NewDB(dsn)
-	if err != nil {
-		log.Fatalf("database init failed: %v", err)
-	}
-
-	judge, err := infrastructure.NewAzureOpenAIJudge(azureEndpoint, azureAPIKey, azureDeployment)
-	if err != nil {
-		log.Fatalf("AI judge init failed: %v", err)
-	}
-
-	// ── Repository layer ─────────────────────────────────────────────────────
-	recordsRepo := repository.NewIngestedRecordRepository(db)
-	feedbackRepo := repository.NewHumanFeedbackRepository(db)
-
-	// ── Use-case layer ───────────────────────────────────────────────────────
-	ingestionUC := usecase.NewIngestionUseCase(recordsRepo)
-	feedbackUC := usecase.NewFeedbackUseCase(recordsRepo, feedbackRepo)
-	aiJudgeUC := usecase.NewAIJudgeUseCase(recordsRepo, feedbackRepo, judge)
-
-	// ── API layer ────────────────────────────────────────────────────────────
-	handler := api.NewHandler(ingestionUC, feedbackUC, recordsRepo)
-	router := api.NewRouter(handler)
-
-	// ── Background worker ────────────────────────────────────────────────────
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-
-	go aiJudgeUC.StartWorker(ctx)
-
-	// ── Graceful shutdown ────────────────────────────────────────────────────
-	quit := make(chan os.Signal, 1)
-	signal.Notify(quit, syscall.SIGINT, syscall.SIGTERM)
-
-	go func() {
-		<-quit
-		log.Println("shutdown signal received")
-		cancel() // stop the AI Judge worker
-	}()
-
-	log.Printf("server listening on :%s", port)
-	if err = router.Start(":" + port); err != nil {
-		log.Printf("server stopped: %v", err)
+	if err := run(ctx); err != nil {
+		log.Fatal(err)
 	}
 }
 
-func mustEnv(key string) string {
-	v := os.Getenv(key)
-	if v == "" {
-		log.Fatalf("required environment variable %q is not set", key)
+// run wires the application together and serves until ctx is cancelled.
+func run(ctx context.Context) error {
+	dsn := os.Getenv("POSTGRES_DSN")
+	if dsn == "" {
+		return errors.New("environment variable POSTGRES_DSN is not set")
 	}
-	return v
+	port := getEnv("PORT", "8080")
+	ollamaURL := getEnv("OLLAMA_URL", "http://127.0.0.1:11434")
+	ollamaModel := getEnv("OLLAMA_MODEL", "llama3.2")
+
+	db, err := repository.NewDB(dsn)
+	if err != nil {
+		return fmt.Errorf("database init failed: %w", err)
+	}
+
+	recordsRepo := repository.NewIngestedRecordRepository(db)
+	feedbackRepo := repository.NewHumanFeedbackRepository(db)
+	judge := infrastructure.NewOllamaJudge(ollamaURL, ollamaModel)
+
+	aiJudgeUC := usecase.NewAIJudgeUseCase(recordsRepo, feedbackRepo, judge)
+	router := api.NewRouter(api.NewHandler(
+		usecase.NewIngestionUseCase(recordsRepo),
+		usecase.NewFeedbackUseCase(recordsRepo, feedbackRepo),
+		recordsRepo,
+	))
+
+	// The worker also stops when the server fails, not only on a signal.
+	workerCtx, stopWorker := context.WithCancel(ctx)
+	workerDone := make(chan struct{})
+	go func() {
+		defer close(workerDone)
+		aiJudgeUC.StartWorker(workerCtx)
+	}()
+	defer func() {
+		stopWorker()
+		<-workerDone
+	}()
+
+	serverErr := make(chan error, 1)
+	go func() { serverErr <- router.Start(":" + port) }()
+
+	select {
+	case err := <-serverErr:
+		return fmt.Errorf("server stopped: %w", err)
+	case <-ctx.Done():
+	}
+
+	log.Println("shutting down")
+	shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	if err := router.Shutdown(shutdownCtx); err != nil && !errors.Is(err, http.ErrServerClosed) {
+		return fmt.Errorf("shutdown: %w", err)
+	}
+	return nil
 }
 
 func getEnv(key, fallback string) string {
