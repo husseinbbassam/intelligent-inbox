@@ -1,231 +1,113 @@
-# Intelligent Inbox — Self-Evolving AI Data Inbox
+# Intelligent Inbox
 
-A production-ready Go microservice that ingests data from multiple source systems, stores it in PostgreSQL, and uses an Azure OpenAI "Judge" to filter contextual noise — even when the JSON structure is syntactically valid.
+A Go service that receives JSON records from several source systems, stores them in PostgreSQL and asks a local language model whether each one is meaningful (`CLEAN`) or junk (`NOISE`). It targets records that pass schema checks but make no sense, such as a temperature of -9999 or a vendor called "asdfghj123".
 
-## Architecture
+People can correct the model. The latest corrections for a source system are added to the prompt for its next records.
 
-```
-┌─────────────────────────────────────────────────────────────────┐
-│                        Clean Architecture                       │
-│                                                                 │
-│  cmd/server/        Application entry point & DI wiring        │
-│  internal/domain/   Domain models + repository/AIJudge interfaces│
-│  internal/repository/  GORM-backed Postgres implementations     │
-│  internal/usecase/  Business logic (ingestion, AI judge, feedback)│
-│  internal/infrastructure/  Azure OpenAI AIJudge implementation  │
-│  internal/api/      Echo HTTP handlers + router                 │
-└─────────────────────────────────────────────────────────────────┘
-```
+The model runs on your own machine through [Ollama](https://ollama.com), so there is no API key and no cost per request.
 
-The `AIJudge` is defined as an interface in the domain layer (`internal/domain/interfaces.go`), meaning the concrete LLM provider (currently Azure OpenAI) can be swapped for any other provider (OpenAI, Anthropic, a local model, etc.) by implementing that single interface — no business logic changes needed.
+## How it works
 
-## The Self-Learning Loop (Human-in-the-Loop)
+1. `POST /api/v1/ingest/:systemId` checks the required fields and stores the record as `PENDING`.
+2. A background worker looks for waiting records every 10 seconds, oldest first.
+3. For each record it builds a prompt from the record and up to 5 recent human corrections for the same system, and asks the model for a score, a status and a reason.
+4. The verdict is saved on the record. `POST /api/v1/feedback` stores a correction for later prompts.
 
-```
-                  ┌──────────────┐
-   Source System  │   /ingest    │  Raw JSON stored as PENDING
-   ─────────────► │   endpoint   │ ─────────────────────────────►
-                  └──────────────┘                               │
-                                                                 ▼
-                  ┌──────────────────────────────────────────────┐
-                  │            AI Judge Worker (async)           │
-                  │                                              │
-                  │  1. Fetch PENDING records                    │
-                  │  2. Query last 5 human corrections for the   │
-                  │     same SystemID (Few-Shot examples)        │
-                  │  3. Build dynamic prompt:                    │
-                  │       ## Context (human corrections)         │
-                  │       ## Record to Evaluate                  │
-                  │  4. Call Azure OpenAI → score + CLEAN/NOISE  │
-                  │  5. On 401/429/500 → mark PENDING_RETRY,     │
-                  │     log warning, continue pipeline           │
-                  └──────────────────────────────────────────────┘
-                         │                    │
-                   CLEAN ▼              NOISE ▼
-                  ┌────────────┐   ┌────────────────┐
-                  │ Downstream │   │ Human Review   │
-                  │ processing │   │ Queue          │
-                  └────────────┘   └───────┬────────┘
-                                           │
-                              Human corrects wrong label
-                                           │
-                                           ▼
-                                  POST /api/v1/feedback
-                                  { correct_label: "CLEAN",
-                                    correction_note: "..." }
-                                           │
-                                           ▼
-                                  Stored in human_feedback table
-                                           │
-                            Next AI evaluation for this SystemID
-                            includes this correction as a
-                            Few-Shot example → AI learns
-```
+| Status | Meaning |
+|---|---|
+| `PENDING` | Not judged yet |
+| `PENDING_RETRY` | The last attempt failed; tried again after at least a minute |
+| `CLEAN`, `NOISE` | The model's verdict |
+| `FAILED` | Given up after 3 failed attempts |
 
-### Why This Improves Over Time
+If Ollama is not running, is overloaded or does not have the model, the worker stops the current batch and tries again later. This does not count as an attempt, so an outage never turns records into `FAILED`. An unusable answer or a timeout (5 minutes) does count.
 
-Every time a human corrects an AI mistake via the `/feedback` endpoint, that correction is stored in the `human_feedback` table. The next time the AI Judge evaluates a record from the same source system, it fetches the **last 5 corrections** and prepends them to the prompt as labeled examples. This "in-context learning" loop means the AI continuously calibrates to the organisation's specific definition of noise — without retraining.
+## Run it
 
-## Supported Source Systems
-
-| System ID | Schema | Key Noise Signals |
-|-----------|--------|-------------------|
-| `procurement` | `invoice_id`, `vendor_name`, `total_amount`, `description` | Gibberish vendor name, negative total, description of only special characters |
-| `iot` | `device_id`, `sensor_type`, `value`, `timestamp` | Impossible sensor value, random device IDs |
-| `system3` | `source_key`, `data` (arbitrary JSON) | Placeholder for future integration |
-| `system4` | `source_key`, `data` (arbitrary JSON) | Placeholder for future integration |
-
-## Database Schema
-
-```sql
--- Stores all incoming records with AI judgment fields
-CREATE TABLE ingested_records (
-    id           UUID PRIMARY KEY DEFAULT gen_random_uuid(),
-    system_id    TEXT NOT NULL,
-    raw_data     JSONB NOT NULL,
-    ai_score     FLOAT,          -- 0.0 (pure noise) → 1.0 (perfectly clean)
-    ai_status    TEXT DEFAULT 'PENDING', -- PENDING | PENDING_RETRY | CLEAN | NOISE
-    ai_reasoning TEXT,
-    created_at   TIMESTAMPTZ,
-    updated_at   TIMESTAMPTZ
-);
-
--- Stores human corrections used as Few-Shot examples
-CREATE TABLE human_feedbacks (
-    id              UUID PRIMARY KEY DEFAULT gen_random_uuid(),
-    system_id       TEXT NOT NULL,
-    record_id       UUID,
-    original_data   JSONB,
-    correct_label   TEXT NOT NULL,  -- CLEAN | NOISE
-    correction_note TEXT,
-    created_at      TIMESTAMPTZ
-);
-```
-
-## API Reference
-
-### Ingest a Record
+You need Go 1.26 or newer, Docker and Ollama.
 
 ```
-POST /api/v1/ingest/:systemId
-Content-Type: application/json
-
-# Example — Procurement Invoice (CLEAN)
-curl -X POST http://localhost:8080/api/v1/ingest/procurement \
-  -H 'Content-Type: application/json' \
-  -d '{
-    "invoice_id": "INV-2024-001",
-    "vendor_name": "Acme Supplies Ltd",
-    "total_amount": 4500.00,
-    "description": "Office furniture Q1 2024"
-  }'
-
-# Example — IoT Telemetry (likely NOISE — negative temperature)
-curl -X POST http://localhost:8080/api/v1/ingest/iot \
-  -H 'Content-Type: application/json' \
-  -d '{
-    "device_id": "SENSOR-042",
-    "sensor_type": "temperature",
-    "value": -9999.0,
-    "timestamp": "2024-01-15T10:30:00Z"
-  }'
+docker compose up -d
+ollama pull llama3.2
 ```
 
-**Response:** `202 Accepted` with the created record (status = `PENDING`).
+Then start the server. In PowerShell:
 
-### List Records
-
-```
-GET /api/v1/records?system_id=procurement&status=NOISE&limit=20&offset=0
-```
-
-### Get a Single Record
-
-```
-GET /api/v1/records/:id
-```
-
-### Submit Human Feedback
-
-```
-POST /api/v1/feedback
-Content-Type: application/json
-
-{
-  "record_id": "<uuid-of-the-record>",
-  "correct_label": "CLEAN",
-  "correction_note": "Vendor name is unusual but valid — internal test vendor"
-}
-```
-
-## Quick Start
-
-### 1. Start Postgres
-
-```bash
-docker compose up -d postgres
-```
-
-### 2. Configure Environment
-
-```bash
-cp .env.example .env
-# Edit .env and fill in your Azure OpenAI credentials
-```
-
-### 3. Run the Server
-
-```bash
-# Load .env manually or use a tool like direnv
-export $(grep -v '^#' .env | xargs)
+```powershell
+$env:POSTGRES_DSN = "postgres://inbox:inbox_secret@127.0.0.1:5433/intelligent_inbox?sslmode=disable"
 go run ./cmd/server
 ```
 
-The server starts on port `8080` (configurable via `PORT` env var).
-The AI Judge worker starts automatically in the background and polls every **10 seconds** for `PENDING` records.
+In Bash:
 
-## Configuration
-
-| Environment Variable | Required | Description |
-|---------------------|----------|-------------|
-| `POSTGRES_DSN` | ✅ | PostgreSQL connection string |
-| `AZURE_OPENAI_ENDPOINT` | ✅ | Azure OpenAI resource endpoint URL |
-| `AZURE_OPENAI_API_KEY` | ✅ | Azure OpenAI API key |
-| `AZURE_OPENAI_DEPLOYMENT` | ✅ | Azure OpenAI deployment name (e.g. `gpt-4o`) |
-| `PORT` | ❌ | HTTP server port (default: `8080`) |
-
-## Tech Stack
-
-- **Go 1.24+** — language
-- **[Echo v4](https://echo.labstack.com/)** — HTTP framework
-- **[GORM](https://gorm.io/)** — ORM (auto-migrates schema on startup)
-- **[pgx v5](https://github.com/jackc/pgx)** — Postgres driver
-- **[Azure OpenAI SDK for Go](https://github.com/Azure/azure-sdk-for-go/tree/main/sdk/ai/azopenai)** — LLM provider
-- **PostgreSQL 16** — persistence
-
-## Fallback & Resilience
-
-The AI Judge worker handles Azure OpenAI failures gracefully:
-
-| HTTP Status | Behaviour |
-|-------------|-----------|
-| `401 Unauthorized` | Mark record `PENDING_RETRY`, log warning, continue |
-| `429 Too Many Requests` | Mark record `PENDING_RETRY`, log warning, continue |
-| `500 Internal Server Error` | Mark record `PENDING_RETRY`, log warning, continue |
-| Parse error | Log warning, skip record (remains `PENDING` for next cycle) |
-| Any other error | Log warning, skip record |
-
-`PENDING_RETRY` records are currently visible in the API but not automatically re-queued. A future enhancement could add a scheduled retry sweep that moves `PENDING_RETRY` records back to `PENDING` after a cooldown period.
-
-## Swapping the AI Provider
-
-To replace Azure OpenAI with a different LLM (e.g. standard OpenAI, Anthropic Claude, or a local Ollama model), implement the `domain.AIJudge` interface:
-
-```go
-// internal/domain/interfaces.go
-type AIJudge interface {
-    Judge(ctx context.Context, systemID SystemID, rawData []byte, fewShots []*HumanFeedback) (*JudgeResult, error)
-}
+```bash
+cp .env.example .env
+set -a; . ./.env; set +a
+go run ./cmd/server
 ```
 
-Then pass your new implementation to `usecase.NewAIJudgeUseCase(...)` in `cmd/server/main.go`. No other code changes are required.
+The tables are created at startup. The password in `docker-compose.yaml` is for local use only, and the database is reachable only from your own machine, on port 5433 so that it does not clash with an installed PostgreSQL.
+
+| Variable | Default | |
+|---|---|---|
+| `POSTGRES_DSN` | required | PostgreSQL connection string |
+| `OLLAMA_URL` | `http://127.0.0.1:11434` | Ollama server |
+| `OLLAMA_MODEL` | `llama3.2` | Any chat model you have pulled |
+| `PORT` | `8080` | HTTP port |
+
+## API
+
+```bash
+# Send a record
+curl -X POST http://127.0.0.1:8080/api/v1/ingest/iot \
+  -d '{"device_id":"SENSOR-042","sensor_type":"temperature","value":-9999,"timestamp":"2026-01-15T10:30:00Z"}'
+
+# Read records; all four parameters are optional, limit is at most 200
+curl "http://127.0.0.1:8080/api/v1/records?system_id=iot&status=NOISE&limit=20&offset=0"
+curl http://127.0.0.1:8080/api/v1/records/<id>
+
+# Correct a verdict
+curl -X POST http://127.0.0.1:8080/api/v1/feedback -H "Content-Type: application/json" \
+  -d '{"record_id":"<id>","correct_label":"CLEAN","correction_note":"Calibration rig, sends -9999 on purpose"}'
+```
+
+`GET /health` answers as long as the process is up. It does not check the database or the model.
+
+| System ID | Required fields |
+|---|---|
+| `procurement` | `invoice_id`, `vendor_name`, `total_amount`, `description` |
+| `iot` | `device_id`, `sensor_type`, `value`, `timestamp` |
+| `system3`, `system4` | `source_key`, `data` (any JSON except `null`) |
+
+## Code layout
+
+- `internal/domain`: records, errors, and the interfaces for storage and the model
+- `internal/usecase`: ingestion, feedback and the worker; depends only on `domain`
+- `internal/infrastructure`: the prompt and the Ollama client
+- `internal/repository`: PostgreSQL storage with GORM
+- `internal/api`: HTTP handlers with Echo
+- `cmd/server`: wiring and shutdown
+
+The domain structs carry GORM tags, so the domain package is not completely free of storage details. To use another model provider, implement `domain.AIJudge` and create it in `cmd/server/main.go`.
+
+## Tests
+
+```
+go test ./...
+```
+
+The tests need no model. The storage tests are skipped unless `TEST_POSTGRES_DSN` points to a PostgreSQL database; they create the tables there and roll back their data. CI runs them against PostgreSQL 16.
+
+## Limits
+
+- How well records are classified depends on the model. This has not been measured, and the project has so far been run only against a stand-in for Ollama, not a real model.
+- There is no authentication. Do not expose the service to a network you do not trust.
+- A record can contain text that tries to influence the model. The prompt tells the model to ignore it, which is not a guarantee.
+- A correction guides later prompts. It does not change the verdict on the corrected record.
+- Run one instance only. Two workers would judge the same records twice.
+- Requests are limited to 8 KB, and corrections that would make the prompt too long are left out.
+- `FAILED` records are not retried, and there is no endpoint to reset them.
+
+## Licence
+
+[MIT](LICENSE)
