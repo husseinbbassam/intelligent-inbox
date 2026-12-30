@@ -15,7 +15,17 @@ const (
 	AIStatusPendingRetry AIStatus = "PENDING_RETRY"
 	AIStatusClean        AIStatus = "CLEAN"
 	AIStatusNoise        AIStatus = "NOISE"
+	AIStatusFailed       AIStatus = "FAILED"
 )
+
+// Valid reports whether s is one of the known statuses.
+func (s AIStatus) Valid() bool {
+	switch s {
+	case AIStatusPending, AIStatusPendingRetry, AIStatusClean, AIStatusNoise, AIStatusFailed:
+		return true
+	}
+	return false
+}
 
 // SystemID identifies the source system that produced a record.
 type SystemID string
@@ -27,6 +37,15 @@ const (
 	SystemFour        SystemID = "system4"
 )
 
+// Valid reports whether s is one of the known source systems.
+func (s SystemID) Valid() bool {
+	switch s {
+	case SystemProcurement, SystemIoT, SystemThree, SystemFour:
+		return true
+	}
+	return false
+}
+
 // IngestedRecord is the central entity stored in the ingested_records table.
 type IngestedRecord struct {
 	ID          uuid.UUID       `gorm:"type:uuid;primaryKey;default:gen_random_uuid()" json:"id"`
@@ -35,6 +54,7 @@ type IngestedRecord struct {
 	AIScore     *float64        `gorm:"column:ai_score"                                json:"ai_score"`
 	AIStatus    AIStatus        `gorm:"column:ai_status;default:'PENDING'"             json:"ai_status"`
 	AIReasoning string          `gorm:"column:ai_reasoning;type:text"                  json:"ai_reasoning"`
+	AIAttempts  int             `gorm:"column:ai_attempts;not null;default:0" json:"ai_attempts"`
 	CreatedAt   time.Time       `json:"created_at"`
 	UpdatedAt   time.Time       `json:"updated_at"`
 }
@@ -58,24 +78,25 @@ type JudgeResult struct {
 	Reasoning string   `json:"reasoning"`
 }
 
-// ProcurementInvoice is the payload schema for System 1.
+// ProcurementInvoice is the payload schema for the procurement system.
+// Pointers tell a missing number apart from a zero.
 type ProcurementInvoice struct {
-	InvoiceID   string  `json:"invoice_id"   validate:"required"`
-	VendorName  string  `json:"vendor_name"  validate:"required"`
-	TotalAmount float64 `json:"total_amount" validate:"required"`
-	Description string  `json:"description"  validate:"required"`
+	InvoiceID   string   `json:"invoice_id"`
+	VendorName  string   `json:"vendor_name"`
+	TotalAmount *float64 `json:"total_amount"`
+	Description string   `json:"description"`
 }
 
-// IoTTelemetry is the payload schema for System 2.
+// IoTTelemetry is the payload schema for the IoT system.
 type IoTTelemetry struct {
-	DeviceID   string    `json:"device_id"   validate:"required"`
-	SensorType string    `json:"sensor_type" validate:"required"`
-	Value      float64   `json:"value"`
-	Timestamp  time.Time `json:"timestamp"   validate:"required"`
+	DeviceID   string    `json:"device_id"`
+	SensorType string    `json:"sensor_type"`
+	Value      *float64  `json:"value"`
+	Timestamp  time.Time `json:"timestamp"`
 }
 
-// GenericPayload is the placeholder schema for Systems 3 & 4.
+// GenericPayload is the schema for system3 and system4.
 type GenericPayload struct {
-	SourceKey string          `json:"source_key" validate:"required"`
-	Data      json.RawMessage `json:"data"       validate:"required"`
+	SourceKey string          `json:"source_key"`
+	Data      json.RawMessage `json:"data"`
 }

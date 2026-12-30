@@ -22,14 +22,13 @@ func NewIngestionUseCase(records domain.IngestedRecordRepository) *IngestionUseC
 // record, and returns the created record.
 func (uc *IngestionUseCase) Ingest(ctx context.Context, systemID domain.SystemID, payload []byte) (*domain.IngestedRecord, error) {
 	if err := validatePayload(systemID, payload); err != nil {
-		return nil, fmt.Errorf("payload validation: %w", err)
+		return nil, fmt.Errorf("%w: %w", domain.ErrInvalidInput, err)
 	}
 
-	status := domain.AIStatusPending
 	record := &domain.IngestedRecord{
 		SystemID: systemID,
 		RawData:  payload,
-		AIStatus: status,
+		AIStatus: domain.AIStatusPending,
 	}
 
 	if err := uc.records.Create(ctx, record); err != nil {
@@ -58,6 +57,9 @@ func validatePayload(systemID domain.SystemID, payload []byte) error {
 		if v.VendorName == "" {
 			return fmt.Errorf("vendor_name is required")
 		}
+		if v.TotalAmount == nil {
+			return fmt.Errorf("total_amount is required")
+		}
 		if v.Description == "" {
 			return fmt.Errorf("description is required")
 		}
@@ -73,6 +75,9 @@ func validatePayload(systemID domain.SystemID, payload []byte) error {
 		if v.SensorType == "" {
 			return fmt.Errorf("sensor_type is required")
 		}
+		if v.Value == nil {
+			return fmt.Errorf("value is required")
+		}
 		if v.Timestamp.IsZero() {
 			return fmt.Errorf("timestamp is required")
 		}
@@ -84,6 +89,9 @@ func validatePayload(systemID domain.SystemID, payload []byte) error {
 		}
 		if v.SourceKey == "" {
 			return fmt.Errorf("source_key is required")
+		}
+		if len(v.Data) == 0 || string(v.Data) == "null" {
+			return fmt.Errorf("data is required")
 		}
 
 	default:

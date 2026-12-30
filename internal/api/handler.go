@@ -2,8 +2,13 @@ package api
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
+	"log"
+	"math"
 	"net/http"
+	"strconv"
 
 	"github.com/google/uuid"
 	"github.com/labstack/echo/v4"
@@ -44,15 +49,21 @@ func (h *Handler) HealthCheck(c echo.Context) error {
 func (h *Handler) Ingest(c echo.Context) error {
 	systemID := domain.SystemID(c.Param("systemId"))
 
-	// Read body as raw JSON to preserve it for JSONB storage.
-	var raw json.RawMessage
-	if err := c.Bind(&raw); err != nil || !json.Valid(raw) {
+	raw, err := io.ReadAll(c.Request().Body)
+	if err != nil {
+		var httpErr *echo.HTTPError // set by the body limit
+		if errors.As(err, &httpErr) {
+			return httpErr
+		}
+		return echo.NewHTTPError(http.StatusBadRequest, "could not read request body")
+	}
+	if !json.Valid(raw) {
 		return echo.NewHTTPError(http.StatusBadRequest, "request body must be valid JSON")
 	}
 
 	record, err := h.ingestion.Ingest(c.Request().Context(), systemID, raw)
 	if err != nil {
-		return echo.NewHTTPError(http.StatusUnprocessableEntity, err.Error())
+		return toHTTPError(err)
 	}
 
 	return c.JSON(http.StatusAccepted, record)
@@ -61,26 +72,34 @@ func (h *Handler) Ingest(c echo.Context) error {
 // ListRecords godoc
 // GET /api/v1/records?system_id=&status=&limit=&offset=
 func (h *Handler) ListRecords(c echo.Context) error {
-	filter := domain.ListFilter{}
+	var filter domain.ListFilter
 
 	if s := c.QueryParam("system_id"); s != "" {
 		sid := domain.SystemID(s)
+		if !sid.Valid() {
+			return echo.NewHTTPError(http.StatusBadRequest, "unknown system_id")
+		}
 		filter.SystemID = &sid
 	}
 	if s := c.QueryParam("status"); s != "" {
 		st := domain.AIStatus(s)
+		if !st.Valid() {
+			return echo.NewHTTPError(http.StatusBadRequest, "unknown status")
+		}
 		filter.Status = &st
 	}
-	if l := queryInt(c, "limit", 50); l > 0 {
-		filter.Limit = l
+
+	var err error
+	if filter.Limit, err = queryInt(c, "limit", 50, 1, 200); err != nil {
+		return err
 	}
-	if o := queryInt(c, "offset", 0); o >= 0 {
-		filter.Offset = o
+	if filter.Offset, err = queryInt(c, "offset", 0, 0, math.MaxInt32); err != nil {
+		return err
 	}
 
 	records, err := h.records.List(c.Request().Context(), filter)
 	if err != nil {
-		return echo.NewHTTPError(http.StatusInternalServerError, "failed to list records")
+		return toHTTPError(err)
 	}
 
 	return c.JSON(http.StatusOK, records)
@@ -96,7 +115,7 @@ func (h *Handler) GetRecord(c echo.Context) error {
 
 	record, err := h.records.GetByID(c.Request().Context(), id)
 	if err != nil {
-		return echo.NewHTTPError(http.StatusNotFound, "record not found")
+		return toHTTPError(err)
 	}
 
 	return c.JSON(http.StatusOK, record)
@@ -107,9 +126,9 @@ func (h *Handler) GetRecord(c echo.Context) error {
 // Body: { "record_id": "<uuid>", "correct_label": "CLEAN|NOISE", "correction_note": "..." }
 func (h *Handler) SubmitFeedback(c echo.Context) error {
 	var req struct {
-		RecordID       string           `json:"record_id"`
-		CorrectLabel   domain.AIStatus  `json:"correct_label"`
-		CorrectionNote string           `json:"correction_note"`
+		RecordID       string          `json:"record_id"`
+		CorrectLabel   domain.AIStatus `json:"correct_label"`
+		CorrectionNote string          `json:"correction_note"`
 	}
 
 	if err := c.Bind(&req); err != nil {
@@ -128,21 +147,35 @@ func (h *Handler) SubmitFeedback(c echo.Context) error {
 		req.CorrectionNote,
 	)
 	if err != nil {
-		return echo.NewHTTPError(http.StatusUnprocessableEntity, err.Error())
+		return toHTTPError(err)
 	}
 
 	return c.JSON(http.StatusCreated, fb)
 }
 
-// queryInt reads a query-string integer with a fallback default.
-func queryInt(c echo.Context, key string, defaultVal int) int {
+// toHTTPError maps domain errors to status codes. Anything unexpected is logged
+// and hidden from the client.
+func toHTTPError(err error) error {
+	switch {
+	case errors.Is(err, domain.ErrNotFound):
+		return echo.NewHTTPError(http.StatusNotFound, domain.ErrNotFound.Error())
+	case errors.Is(err, domain.ErrInvalidInput):
+		return echo.NewHTTPError(http.StatusUnprocessableEntity, err.Error())
+	default:
+		log.Printf("ERROR: %v", err)
+		return echo.NewHTTPError(http.StatusInternalServerError, "internal error")
+	}
+}
+
+// queryInt reads an integer query parameter and checks its range.
+func queryInt(c echo.Context, key string, defaultVal, lo, hi int) (int, error) {
 	v := c.QueryParam(key)
 	if v == "" {
-		return defaultVal
+		return defaultVal, nil
 	}
-	var n int
-	if _, err := fmt.Sscanf(v, "%d", &n); err != nil {
-		return defaultVal
+	n, err := strconv.Atoi(v)
+	if err != nil || n < lo || n > hi {
+		return 0, echo.NewHTTPError(http.StatusBadRequest, fmt.Sprintf("%s must be a number from %d to %d", key, lo, hi))
 	}
-	return n
+	return n, nil
 }

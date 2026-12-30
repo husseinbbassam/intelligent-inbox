@@ -12,6 +12,8 @@ func NewRouter(h *Handler) *echo.Echo {
 	e.Use(middleware.Logger())
 	e.Use(middleware.Recover())
 	e.Use(middleware.RequestID())
+	// Payloads go into a model prompt with a fixed context window, so keep them small.
+	e.Use(middleware.BodyLimit("8K"))
 
 	// Health check
 	e.GET("/health", h.HealthCheck)

@@ -32,7 +32,7 @@ func (uc *FeedbackUseCase) SubmitFeedback(
 	correctionNote string,
 ) (*domain.HumanFeedback, error) {
 	if correctLabel != domain.AIStatusClean && correctLabel != domain.AIStatusNoise {
-		return nil, fmt.Errorf("correct_label must be CLEAN or NOISE, got %q", correctLabel)
+		return nil, fmt.Errorf("%w: correct_label must be CLEAN or NOISE, got %q", domain.ErrInvalidInput, correctLabel)
 	}
 
 	rec, err := uc.records.GetByID(ctx, recordID)

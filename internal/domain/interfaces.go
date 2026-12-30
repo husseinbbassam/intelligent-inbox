@@ -2,23 +2,33 @@ package domain
 
 import (
 	"context"
+	"time"
 
 	"github.com/google/uuid"
 )
 
 // IngestedRecordRepository defines persistence operations for IngestedRecord.
 type IngestedRecordRepository interface {
-	// Create persists a new record and returns it with its generated ID.
+	// Create persists a new record and fills in its generated ID. It returns
+	// ErrInvalidInput if the store cannot represent the payload.
 	Create(ctx context.Context, record *IngestedRecord) error
 
-	// GetByID fetches a single record by primary key.
+	// GetByID fetches a single record, or returns ErrNotFound.
 	GetByID(ctx context.Context, id uuid.UUID) (*IngestedRecord, error)
 
-	// List returns all records, optionally filtered by status.
+	// List returns records matching the filter, newest first.
 	List(ctx context.Context, filter ListFilter) ([]*IngestedRecord, error)
 
-	// UpdateJudgment persists the AI scoring fields on an existing record.
-	UpdateJudgment(ctx context.Context, id uuid.UUID, score float64, status AIStatus, reasoning string) error
+	// ListDue returns records waiting for the judge, oldest first: every PENDING
+	// record, and PENDING_RETRY records last updated before retryBefore.
+	ListDue(ctx context.Context, retryBefore time.Time, limit int) ([]*IngestedRecord, error)
+
+	// SaveJudgment stores the judge's verdict on a record.
+	SaveJudgment(ctx context.Context, id uuid.UUID, result JudgeResult) error
+
+	// SaveJudgeFailure stores why a record has no verdict yet, its new status and
+	// the number of failed attempts so far.
+	SaveJudgeFailure(ctx context.Context, id uuid.UUID, status AIStatus, attempts int, reason string) error
 }
 
 // HumanFeedbackRepository defines persistence operations for HumanFeedback.
@@ -27,16 +37,16 @@ type HumanFeedbackRepository interface {
 	Create(ctx context.Context, feedback *HumanFeedback) error
 
 	// LatestBySystem returns the most recent n feedback entries for a given system.
-	// These are used as Few-Shot examples in the AI Judge prompt.
+	// These are used as few-shot examples in the prompt.
 	LatestBySystem(ctx context.Context, systemID SystemID, n int) ([]*HumanFeedback, error)
 }
 
-// AIJudge is the interface that any LLM provider must satisfy.
-// Defining it as an interface allows the concrete provider (Azure OpenAI,
-// OpenAI, Anthropic, etc.) to be swapped without touching business logic.
+// AIJudge classifies a payload. The rest of the application knows the model
+// only through this interface.
 type AIJudge interface {
 	// Judge evaluates a raw JSON payload from the given system, optionally
-	// enriched with Few-Shot examples from previous human corrections.
+	// guided by earlier human corrections. It returns ErrJudgeUnavailable when
+	// the model service itself is the problem; any other error is about this record.
 	Judge(ctx context.Context, systemID SystemID, rawData []byte, fewShots []*HumanFeedback) (*JudgeResult, error)
 }
 
