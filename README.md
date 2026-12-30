@@ -100,7 +100,7 @@ The tests need no model. The storage tests are skipped unless `TEST_POSTGRES_DSN
 
 ## Limits
 
-- How well records are classified depends on the model. This has not been measured, and the project has so far been run only against a stand-in for Ollama, not a real model.
+- How well records are classified depends on the model. The project has been tested by hand with a real model through Ollama, but the automated tests use a stand-in and do not measure accuracy.
 - There is no authentication. Do not expose the service to a network you do not trust.
 - A record can contain text that tries to influence the model. The prompt tells the model to ignore it, which is not a guarantee.
 - A correction guides later prompts. It does not change the verdict on the corrected record.
